@@ -1,0 +1,83 @@
+name: Test the skrape bottle
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  attestations: read
+
+concurrency:
+  group: tap-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            platform: macos-arm64
+          - os: ubuntu-24.04
+            platform: linux-x64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: tap
+          persist-credentials: false
+      - name: Require the attested formula and native manifest before installation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: skrapeit/skrape.it
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          tag=cli-v0.2.0
+          sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+          manifest="skrape-$tag-$PLATFORM.json"
+          gh release download "$tag" -p "$manifest" -p skrape.rb
+          cmp skrape.rb tap/Formula/skrape.rb
+          for file in skrape.rb "$manifest"; do
+            gh attestation verify "$file" --repo "$GH_REPO" --source-digest "$sha" \
+              --source-ref refs/heads/master --signer-workflow "$GH_REPO/.github/workflows/native-contracts.yml"
+          done
+          jq -er --arg sha "$sha" --arg platform "$PLATFORM" \
+            'select(.source == $sha and .platform == $platform and .version == "0.2.0") | .executableSha256' "$manifest" > expected
+
+      - uses: actions/checkout@v7
+        with:
+          repository: Homebrew/brew
+          ref: 11ce0c0669910957684735e9bcbc0b9682a5625e # 7.0.25
+          path: brew
+          persist-credentials: false
+      - name: Install from the public release and exercise an offline shop
+        env:
+          HOMEBREW_NO_ANALYTICS: "1"
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          XDG_CONFIG_HOME: ${{ runner.temp }}/tap-config
+        shell: bash
+        run: |
+          export PATH="$PWD/brew/bin:$PATH"
+          test "$(brew --prefix)" = "$PWD/brew"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git clone -q --local tap brew/Library/Taps/skrape-it/homebrew-tap
+          fi
+          brew install skrape-it/tap/skrape
+          cmp skrape.rb brew/Library/Taps/skrape-it/homebrew-tap/Formula/skrape.rb
+          test "$(shasum -a 256 "$(command -v skrape)" | cut -d' ' -f1)" = "$(cat expected)"
+          examples="$(brew --prefix skrape)/libexec"
+          cd "$RUNNER_TEMP"
+          skrape --version | grep -Fx 'skrape version 0.2.0'
+          skrape capabilities --require session > capabilities.json
+          skrape extract "$examples/shop-b.html" --css '#offer' --attr data-eur-cents | grep -F '39900'
+          skrape extract "$examples/shop-b.html" --engine dom --recipe "$examples/shop-b-recipe.json" \
+            --plan "$examples/shop-b.json" --param region=DE |
+            jq -e '.results[0].rows[0] == {"sku":"BLACK-256-X1","region":"DE","cents":48900}'
+          brew uninstall skrape-it/tap/skrape
+          test ! -e "$(brew --prefix)/bin/skrape"
